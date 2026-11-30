@@ -1,107 +1,96 @@
-if refresh:
-    st.cache_data.clear()
+import math
+import time
+from datetime import datetime, date, timedelta
+from urllib.parse import unquote
+from zoneinfo import ZoneInfo
 
-now = datetime.now(KST)
+import requests
+import streamlit as st
+from geopy.geocoders import Nominatim
 
-try:
-    with st.spinner(f"{province} {district}의 위치와 날씨 정보를 불러오는 중..."):
-        coordinates = get_region_coordinates(province, district)
-        if coordinates is None:
-            st.error("선택한 지역의 좌표를 찾지 못했어요. 다른 지역을 선택하거나 잠시 후 다시 시도해 주세요.")
-            st.stop()
-        latitude, longitude = coordinates
-        nx, ny = latlon_to_grid(latitude, longitude)
-        api_key = get_api_key()
-        current_items, forecast_items, base_date, base_time = load_weather(
-            nx, ny, api_key, now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0).isoformat()
-        )
+# ------------------------------------------------------------
+# 기본 설정
+# ------------------------------------------------------------
+st.set_page_config(
+    page_title="오늘의 날씨",
+    page_icon="🌤️",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
-    current_values = {item.get("category"): item.get("obsrValue") for item in current_items}
-    current_temp = safe_float(current_values.get("T1H"))
-    forecast_by_day = organize_forecast(forecast_items, now)
-    today_rows = forecast_by_day.get(now.date(), [])
-    today_high, today_low, is_estimated = get_today_high_low(today_rows)
+KST = ZoneInfo("Asia/Seoul")
+BASE_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
 
-    # 현재 실황 기온을 받지 못한 경우에는 임의로 현재 기온을 만들지 않음
-    current_sky_icon, current_sky_text = weather_description(
-        None,
-        next((row["sky"] for row in today_rows if row["datetime"] >= now and row["sky"]), None),
+# 시·도별 시·군·구 목록
+REGIONS = {
+    "서울특별시": ["종로구", "중구", "용산구", "성동구", "광진구", "동대문구", "중랑구", "성북구", "강북구", "도봉구", "노원구", "은평구", "서대문구", "마포구", "양천구", "강서구", "구로구", "금천구", "영등포구", "동작구", "관악구", "서초구", "강남구", "송파구", "강동구"],
+    "부산광역시": ["중구", "서구", "동구", "영도구", "부산진구", "동래구", "남구", "북구", "해운대구", "사하구", "금정구", "강서구", "연제구", "수영구", "사상구", "기장군"],
+    "대구광역시": ["중구", "동구", "서구", "남구", "북구", "수성구", "달서구", "달성군", "군위군"],
+    "인천광역시": ["중구", "동구", "미추홀구", "연수구", "남동구", "부평구", "계양구", "서구", "강화군", "옹진군"],
+    "광주광역시": ["동구", "서구", "남구", "북구", "광산구"],
+    "대전광역시": ["동구", "중구", "서구", "유성구", "대덕구"],
+    "울산광역시": ["중구", "남구", "동구", "북구", "울주군"],
+    "세종특별자치시": ["세종시"],
+    "경기도": ["수원시", "성남시", "의정부시", "안양시", "부천시", "광명시", "평택시", "동두천시", "안산시", "고양시", "과천시", "구리시", "남양주시", "오산시", "시흥시", "군포시", "의왕시", "하남시", "용인시", "파주시", "이천시", "안성시", "김포시", "화성시", "광주시", "양주시", "포천시", "여주시", "연천군", "가평군", "양평군"],
+    "강원특별자치도": ["춘천시", "원주시", "강릉시", "동해시", "태백시", "속초시", "삼척시", "홍천군", "횡성군", "영월군", "평창군", "정선군", "철원군", "화천군", "양구군", "인제군", "고성군", "양양군"],
+    "충청북도": ["청주시", "충주시", "제천시", "보은군", "옥천군", "영동군", "증평군", "진천군", "괴산군", "음성군", "단양군"],
+    "충청남도": ["천안시", "공주시", "보령시", "아산시", "서산시", "논산시", "계룡시", "당진시", "금산군", "부여군", "서천군", "청양군", "홍성군", "예산군", "태안군"],
+    "전북특별자치도": ["전주시", "군산시", "익산시", "정읍시", "남원시", "김제시", "완주군", "진안군", "무주군", "장수군", "임실군", "순창군", "고창군", "부안군"],
+    "전라남도": ["목포시", "여수시", "순천시", "나주시", "광양시", "담양군", "곡성군", "구례군", "고흥군", "보성군", "화순군", "장흥군", "강진군", "해남군", "영암군", "무안군", "함평군", "영광군", "장성군", "완도군", "진도군", "신안군"],
+    "경상북도": ["포항시", "경주시", "김천시", "안동시", "구미시", "영주시", "영천시", "상주시", "문경시", "경산시", "의성군", "청송군", "영양군", "영덕군", "청도군", "고령군", "성주군", "칠곡군", "예천군", "봉화군", "울진군", "울릉군"],
+    "경상남도": ["창원시", "진주시", "통영시", "사천시", "김해시", "밀양시", "거제시", "양산시", "의령군", "함안군", "창녕군", "고성군", "남해군", "하동군", "산청군", "함양군", "거창군", "합천군"],
+    "제주특별자치도": ["제주시", "서귀포시"],
+}
+
+# ------------------------------------------------------------
+# 화면 디자인
+# ------------------------------------------------------------
+st.markdown("""
+<style>
+    .stApp { background: radial-gradient(circle at 15% 0%, #1b2b49 0, #101827 42%, #090f1b 100%); color: #f4f7fb; }
+    [data-testid="stHeader"] { background: rgba(0,0,0,0); }
+    [data-testid="stToolbar"] { right: 1rem; }
+    h1, h2, h3, p, label { color: #f4f7fb !important; }
+    .main-title { font-size: clamp(2rem, 5vw, 3.3rem); font-weight: 800; letter-spacing: -1.5px; margin-bottom: 0; }
+    .sub-title { color: #aab8ce !important; font-size: 1rem; margin-top: .25rem; }
+    .weather-hero { background: linear-gradient(135deg, rgba(54,79,125,.72), rgba(25,39,65,.82)); border: 1px solid rgba(160,190,230,.18); border-radius: 28px; padding: 28px 30px; box-shadow: 0 18px 50px rgba(0,0,0,.22); }
+    .hero-temp { font-size: clamp(4rem, 10vw, 6.5rem); line-height: 1; font-weight: 800; letter-spacing: -4px; }
+    .hero-desc { color: #c4d2e8; font-size: 1.05rem; margin-top: 10px; }
+    .small-stat { background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.08); padding: 14px 17px; border-radius: 18px; min-height: 82px; }
+    .small-stat-label { color: #aab8ce; font-size: .88rem; }
+    .small-stat-value { color: #fff; font-size: 1.55rem; font-weight: 750; margin-top: 5px; }
+    .day-card { background: rgba(21,33,54,.88); border: 1px solid rgba(160,190,230,.15); border-radius: 22px; padding: 18px; height: 100%; }
+    .day-heading { font-size: 1.15rem; font-weight: 750; margin-bottom: 12px; }
+    .forecast-slot { background: rgba(255,255,255,.055); border-radius: 15px; padding: 13px; margin-top: 10px; }
+    .slot-label { color: #aab8ce; font-size: .86rem; }
+    .slot-temp { font-size: 1.5rem; font-weight: 750; margin: 5px 0; }
+    .slot-weather { color: #dce7f7; font-size: .95rem; }
+    .muted { color: #aab8ce !important; }
+    div[data-testid="stSelectbox"] label { color: #dce7f7 !important; }
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div { background: #18263d; border-color: #344966; color: white; border-radius: 12px; }
+    .stButton button { border-radius: 12px; border: 1px solid #49658d; background: #243b5e; color: white; font-weight: 650; }
+    .stButton button:hover { background: #31527f; border-color: #6b8fbe; color: white; }
+    hr { border-color: rgba(255,255,255,.12); }
+    [data-testid="stAlert"] { border-radius: 14px; }
+</style>
+""", unsafe_allow_html=True)
+
+# ------------------------------------------------------------
+# KMA 격자 좌표 변환 (위도·경도 -> nx, ny)
+# ------------------------------------------------------------
+def latlon_to_grid(lat, lon):
+    re = 6371.00877 / 5.0
+    slat1 = math.radians(30.0)
+    slat2 = math.radians(60.0)
+    olon = math.radians(126.0)
+    olat = math.radians(38.0)
+    xo, yo = 43, 136
+
+    sn = math.log(math.cos(slat1) / math.cos(slat2)) / math.log(
+        math.tan(math.pi / 4 + slat2 / 2) / math.tan(math.pi / 4 + slat1 / 2)
     )
-
-    st.write("")
-    st.markdown('<div class="weather-hero">', unsafe_allow_html=True)
-    left, right = st.columns([1.3, 1])
-    with left:
-        st.markdown(f"<div class='muted'>{province} · {district}</div>", unsafe_allow_html=True)
-        st.markdown(f"<div class='hero-temp'>{f'{current_temp:.1f}°' if current_temp is not None else '--°'}</div>", unsafe_allow_html=True)
-        st.markdown(f"<div class='hero-desc'>{current_sky_icon} 가까운 시간대 예보 · {current_sky_text}</div>", unsafe_allow_html=True)
-        st.markdown(f"<div class='muted' style='margin-top:14px'>기준 시각: {now.strftime('%Y년 %m월 %d일 %H:%M')}</div>", unsafe_allow_html=True)
-    with right:
-        high_text = f"{today_high:.1f}°" if today_high is not None else "정보 없음"
-        low_text = f"{today_low:.1f}°" if today_low is not None else "정보 없음"
-        st.markdown(f"""
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px">
-            <div class="small-stat"><div class="small-stat-label">오늘 최고기온</div><div class="small-stat-value">↑ {high_text}</div></div>
-            <div class="small-stat"><div class="small-stat-label">오늘 최저기온</div><div class="small-stat-value">↓ {low_text}</div></div>
-        </div>
-        """, unsafe_allow_html=True)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    if is_estimated:
-        st.caption("※ 오늘 최고·최저기온 항목이 제공되지 않아, 현재 내려온 시간별 예보 기온의 범위로 대신 표시했어요.")
-    if current_temp is None:
-        st.warning("현재 실황 기온을 가져오지 못했어요. 기상청 실황 자료 발표 시각 또는 API 응답을 확인해 주세요.")
-
-    st.write("")
-    st.subheader("📅 지금부터 3일간의 예보")
-    st.caption("아침(06~10시) · 정오(11~14시) · 저녁(16~21시) 중 대표 시간의 예보를 표시해요. 오늘 이미 지난 시간대는 제외돼요.")
-
-    day_columns = st.columns(3)
-    day_names = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
-    for offset, col in enumerate(day_columns):
-        target_day = now.date() + timedelta(days=offset)
-        rows = forecast_by_day.get(target_day, [])
-        with col:
-            st.markdown('<div class="day-card">', unsafe_allow_html=True)
-            day_label = "오늘" if offset == 0 else ("내일" if offset == 1 else "모레")
-            st.markdown(
-                f"<div class='day-heading'>{day_label} <span class='muted' style='font-size:.9rem;font-weight:400'>{target_day.strftime('%m월 %d일')} · {day_names[target_day.weekday()]}</span></div>",
-                unsafe_allow_html=True,
-            )
-            if not rows:
-                st.markdown("<div class='muted'>예보 자료가 아직 없어요.</div>", unsafe_allow_html=True)
-            else:
-                for period in ["아침", "정오", "저녁"]:
-                    row = choose_period_row(rows, period, now, target_day)
-                    if row is None:
-                        if offset == 0:
-                            continue
-                        st.markdown(f"<div class='forecast-slot'><div class='slot-label'>{period}</div><div class='muted'>예보 정보 없음</div></div>", unsafe_allow_html=True)
-                        continue
-                    icon, description = weather_description(row["pty"], row["sky"])
-                    temp_text = f"{row['temp']:.1f}°C" if row["temp"] is not None else "기온 정보 없음"
-                    pop_text = f"강수확률 {row['pop']:.0f}%" if row["pop"] is not None else "강수확률 정보 없음"
-                    st.markdown(f"""
-                    <div class="forecast-slot">
-                        <div class="slot-label">{period} · {row['datetime'].strftime('%H:%M')}</div>
-                        <div class="slot-temp">{icon} {temp_text}</div>
-                        <div class="slot-weather">{description}</div>
-                        <div class="slot-label" style="margin-top:7px">☔ {pop_text}</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-            st.markdown('</div>', unsafe_allow_html=True)
-
-    st.write("")
-    st.caption("자료 출처: 기상청 단기예보 조회서비스 · 지역 좌표는 행정구역 대표 위치를 기준으로 조회합니다.")
-    st.caption("※ 날씨는 선택한 시·군·구의 대표 지점 기준이며, 실제 동네별 날씨와 차이가 있을 수 있어요.")
-
-except requests.exceptions.Timeout:
-    st.error("기상청 서버 응답 시간이 초과됐어요. 잠시 후 새로고침해 주세요.")
-except requests.exceptions.HTTPError as error:
-    st.error(f"기상청 API에 접속하지 못했어요. HTTP 오류: {error}")
-except requests.exceptions.RequestException as error:
-    st.error(f"네트워크 연결 중 문제가 발생했어요: {error}")
-except Exception as error:
-    st.error(f"날씨 정보를 불러오는 중 문제가 발생했어요: {error}")
-    st.info("API 키 등록 여부, 공공데이터포털의 활용 승인 상태, API 일일 호출 한도를 확인해 주세요.")
-
+    sf = (math.tan(math.pi / 4 + slat1 / 2) ** sn) * math.cos(slat1) / sn
+    ro = re * sf / (math.tan(math.pi / 4 + olat / 2) ** sn)
+    ra = re * sf / (math.tan(math.pi / 4 + math.radians(lat) / 2) ** sn)
+    theta = math.radians(lon) - olon
+    if theta > math.pi:
