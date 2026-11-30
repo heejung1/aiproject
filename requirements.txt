@@ -6,3 +6,4 @@ plotly
 matplotlib
 numpy
 scikit-learn
+geopy>=2.4.1
